@@ -92,8 +92,8 @@ var innerBlobRe = regexp.MustCompile(`(?:^|/)blobs/sha256/([0-9a-f]+)$`)
 // deterministic tar hash, unique to gobsi, so those deduplicate only against
 // other gobsi-built layers.
 //
-// Gzip-compressed layers must be decompressed before the inner entry can be
-// read, so the blob is opened as gzip and read as a plain tar if it is not one.
+// The blob is read through UncompressedLayer, so gzip-compressed and plain tar
+// layers are both handled regardless of their descriptor's media type.
 func InnerArtifactHash(blobPath string) (string, error) {
 	f, err := os.Open(blobPath)
 	if err != nil {
@@ -101,21 +101,11 @@ func InnerArtifactHash(blobPath string) (string, error) {
 	}
 	defer f.Close()
 
-	var tarReader *tar.Reader
-	gzipReader, err := gzip.NewReader(f)
-	if err == nil {
-		defer gzipReader.Close()
-		tarReader = tar.NewReader(gzipReader)
-	} else if errors.Is(err, gzip.ErrHeader) || // not gzip
-		errors.Is(err, io.EOF) || // empty blob
-		errors.Is(err, io.ErrUnexpectedEOF) { // shorter than the 10-byte gzip header
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return "", err
-		}
-		tarReader = tar.NewReader(f)
-	} else {
+	layer, err := UncompressedLayer(f)
+	if err != nil {
 		return "", err
 	}
+	tarReader := tar.NewReader(layer)
 	for {
 		hdr, err := tarReader.Next()
 		if err == io.EOF {
@@ -132,6 +122,27 @@ func InnerArtifactHash(blobPath string) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+// UncompressedLayer returns a reader over the uncompressed tar stream of the
+// layer blob in r. Compression is detected from the blob's content rather than
+// trusted from the descriptor's media type, which producers and registry
+// round-trips do not always set consistently: a gzip blob is decompressed, and
+// anything else is returned as-is, to be read as a plain tar.
+func UncompressedLayer(r io.ReadSeeker) (io.Reader, error) {
+	gzipReader, err := gzip.NewReader(r)
+	if err == nil {
+		return gzipReader, nil
+	}
+	if !errors.Is(err, gzip.ErrHeader) && // not gzip
+		!errors.Is(err, io.EOF) && // empty blob
+		!errors.Is(err, io.ErrUnexpectedEOF) { // shorter than the 10-byte gzip header
+		return nil, err
+	}
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	return r, nil
 }
 
 // CopyBlob copies the blob at srcPath into dstDir's blob store, named by dgst,
