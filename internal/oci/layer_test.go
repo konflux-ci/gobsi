@@ -3,8 +3,10 @@ package oci_test
 import (
 	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/konflux-ci/gobsi/internal/oci"
 	"github.com/konflux-ci/gobsi/internal/source"
+	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
@@ -41,9 +44,9 @@ func TestCreateLayer(t *testing.T) {
 		t.Fatalf("CreateLayer failed: %v", err)
 	}
 
-	// Descriptor should have correct mediaType
-	if layerInfo.Descriptor.MediaType != ocispec.MediaTypeImageLayer {
-		t.Errorf("expected mediaType %s, got %s", ocispec.MediaTypeImageLayer, layerInfo.Descriptor.MediaType)
+	// Descriptor should identify a gzip-compressed OCI layer.
+	if layerInfo.Descriptor.MediaType != ocispec.MediaTypeImageLayerGzip {
+		t.Errorf("expected mediaType %s, got %s", ocispec.MediaTypeImageLayerGzip, layerInfo.Descriptor.MediaType)
 	}
 
 	// Blob file should exist
@@ -52,13 +55,37 @@ func TestCreateLayer(t *testing.T) {
 	if _, err := os.Stat(blobPath); err != nil {
 		t.Fatalf("layer blob missing: %v", err)
 	}
-
-	// Extract the tar and verify internal structure
 	blobData, err := os.ReadFile(blobPath)
 	if err != nil {
-		t.Fatalf("reading blob: %v", err)
+		t.Fatalf("reading layer blob: %v", err)
 	}
-	tr := tar.NewReader(bytes.NewReader(blobData))
+
+	// The descriptor digest and size cover the compressed blob.
+	if got, want := digest.FromBytes(blobData), layerInfo.Descriptor.Digest; got != want {
+		t.Errorf("descriptor digest: got %s, want %s", got, want)
+	}
+	if got, want := int64(len(blobData)), layerInfo.Descriptor.Size; got != want {
+		t.Errorf("descriptor size: got %d, want %d", got, want)
+	}
+
+	// DiffID covers the uncompressed tar.
+	gzipReader, err := gzip.NewReader(bytes.NewReader(blobData))
+	if err != nil {
+		t.Fatalf("opening compressed layer: %v", err)
+	}
+	tarData, err := io.ReadAll(gzipReader)
+	if err != nil {
+		t.Fatalf("decompressing layer: %v", err)
+	}
+	if err := gzipReader.Close(); err != nil {
+		t.Fatalf("closing compressed layer: %v", err)
+	}
+	if got, want := layerInfo.DiffID, digest.FromBytes(tarData); got != want {
+		t.Errorf("diff ID: got %s, want %s", got, want)
+	}
+
+	// Extract the uncompressed tar and verify its internal structure.
+	tr := tar.NewReader(bytes.NewReader(tarData))
 
 	foundBlob := false
 	foundSymlink := false
@@ -101,5 +128,19 @@ func TestCreateLayer(t *testing.T) {
 	// DiffID should be set
 	if layerInfo.DiffID == "" {
 		t.Error("DiffID is empty")
+	}
+
+	// Gzip headers and layer tars are deterministic for identical inputs.
+	repeatedDir := t.TempDir()
+	if err := oci.CreateOCIDirectory(repeatedDir); err != nil {
+		t.Fatalf("creating repeated OCI directory: %v", err)
+	}
+	repeated, err := oci.CreateLayer(repeatedDir, artifact)
+	if err != nil {
+		t.Fatalf("creating repeated layer: %v", err)
+	}
+	if repeated.Descriptor.Digest != layerInfo.Descriptor.Digest {
+		t.Errorf("repeated layer digest: got %s, want %s",
+			repeated.Descriptor.Digest, layerInfo.Descriptor.Digest)
 	}
 }

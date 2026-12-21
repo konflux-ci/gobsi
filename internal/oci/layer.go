@@ -2,6 +2,7 @@ package oci
 
 import (
 	"archive/tar"
+	"compress/gzip"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -39,8 +40,9 @@ func dirHeader(name string, mode int64) *tar.Header {
 	}
 }
 
-// CreateLayer writes a single-artifact layer tar into ociDir's blob store and
-// returns its descriptor and diff ID. The artifact's checksum must be set.
+// CreateLayer writes a single-artifact gzip-compressed layer tar into ociDir's
+// blob store and returns its descriptor and uncompressed diff ID. The
+// artifact's checksum must be set.
 func CreateLayer(ociDir string, a source.Artifact) (LayerInfo, error) {
 	artifactPath := a.Path
 	driverName := a.DriverName
@@ -65,11 +67,12 @@ func CreateLayer(ociDir string, a source.Artifact) (LayerInfo, error) {
 
 	artifactName := filepath.Base(artifactPath)
 
-	// Write the layer tar to a temp file. We use a temp file because the
-	// final blob filename is the tar's own sha256, which we don't know until
-	// we've finished writing it. MultiWriter hashes the tar while writing.
+	// Write the gzip-compressed layer to a temp file. We use a temp file because
+	// the final blob filename is the compressed layer's sha256, which we don't
+	// know until we've finished writing it. Hash the compressed bytes for the
+	// descriptor digest and the uncompressed tar bytes for the diff ID.
 	blobDir := filepath.Join(ociDir, "blobs", "sha256")
-	tmpFile, err := os.CreateTemp(blobDir, "layer-*.tar.tmp")
+	tmpFile, err := os.CreateTemp(blobDir, "layer-*.tar.gz.tmp")
 	if err != nil {
 		return LayerInfo{}, err
 	}
@@ -79,8 +82,10 @@ func CreateLayer(ociDir string, a source.Artifact) (LayerInfo, error) {
 		os.Remove(tmpPath)
 	}()
 
-	tarHasher := sha256.New()
-	tw := tar.NewWriter(io.MultiWriter(tmpFile, tarHasher))
+	compressedHasher := sha256.New()
+	uncompressedHasher := sha256.New()
+	gzipWriter := gzip.NewWriter(io.MultiWriter(tmpFile, compressedHasher))
+	tw := tar.NewWriter(io.MultiWriter(gzipWriter, uncompressedHasher))
 
 	blobPath := fmt.Sprintf("./blobs/sha256/%s", checksum)
 	linkTarget := fmt.Sprintf("../blobs/sha256/%s", checksum)
@@ -139,30 +144,30 @@ func CreateLayer(ociDir string, a source.Artifact) (LayerInfo, error) {
 	if err := tw.Close(); err != nil {
 		return LayerInfo{}, err
 	}
+	if err := gzipWriter.Close(); err != nil {
+		return LayerInfo{}, err
+	}
 	if err := tmpFile.Close(); err != nil {
 		return LayerInfo{}, err
 	}
 
-	tarDigest := fmt.Sprintf("sha256:%x", tarHasher.Sum(nil))
-	tarHash := fmt.Sprintf("%x", tarHasher.Sum(nil))
-	finalPath := filepath.Join(blobDir, tarHash)
+	layerDigest := digest.Digest(fmt.Sprintf("sha256:%x", compressedHasher.Sum(nil)))
+	diffID := digest.Digest(fmt.Sprintf("sha256:%x", uncompressedHasher.Sum(nil)))
+	finalPath := filepath.Join(blobDir, layerDigest.Encoded())
 	if err := os.Rename(tmpPath, finalPath); err != nil {
 		return LayerInfo{}, err
 	}
 
-	tarFi, err := os.Stat(finalPath)
+	layerFi, err := os.Stat(finalPath)
 	if err != nil {
 		return LayerInfo{}, err
 	}
-	tarSize := tarFi.Size()
-
-	diffID := digest.Digest(tarDigest)
 
 	return LayerInfo{
 		Descriptor: ocispec.Descriptor{
-			MediaType:   ocispec.MediaTypeImageLayer,
-			Digest:      digest.Digest(tarDigest),
-			Size:        tarSize,
+			MediaType:   ocispec.MediaTypeImageLayerGzip,
+			Digest:      layerDigest,
+			Size:        layerFi.Size(),
 			Annotations: annotations,
 		},
 		DiffID: diffID,

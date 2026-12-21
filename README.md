@@ -144,24 +144,31 @@ err := gobsi.BuildSourceImage(gobsi.BuildConfig{
   is read from the RPM header via
   [`cavaliergopher/rpm`](https://github.com/cavaliergopher/rpm); the whole file
   is also hashed so every artifact carries a checksum.
-- **OCI layout** (`internal/oci`) — builds the layout, per-artifact layer tars, config,
-  manifest, and index using the official
+- **OCI layout** (`internal/oci`) — builds the layout, per-artifact gzip-compressed
+  layer tars, config, manifest, and index using the official
   [`opencontainers/image-spec`](https://github.com/opencontainers/image-spec)
   Go types. Each layer tar mirrors the content layout BSI produces
   (`blobs/sha256/<checksum>` plus a `<driver>/` symlink), with normalized modes,
-  zeroed mtimes/ownership, and deterministic ordering so builds are reproducible.
+  zeroed mtimes/ownership, deterministic ordering, and deterministic gzip
+  encoding, so builds are reproducible (see [Reproducibility](#reproducibility)).
+  The layer descriptor digest covers the compressed blob; the image
+  config's diff ID covers the uncompressed tar.
 - **Artifact metadata** is emitted as `source.artifact.*` OCI descriptor
   annotations on each layer.
 - **Merging** (`internal/oci/merge.go`) — loads an existing OCI source-image layout,
   copies its layer blobs into the output, and recovers each layer's inner
-  artifact hash (decompressing gzip layers, e.g. images recompressed by a
-  registry) so it can be deduplicated against everything already added.
+  artifact hash (decompressing gzip layers, whether gobsi or another tool
+  compressed them) so it can be deduplicated against everything already added.
 
 ### Reproducibility
 
 Layer tars are written deterministically: entries are ordered depth-first by
-path segment, mtimes and ownership are zeroed, and directory/file modes are
-normalized. The same inputs yield byte-identical tars.
+path segment, mtimes and ownership are zeroed, directory/file modes are
+normalized, and gzip headers contain no build-time data. The same inputs yield
+byte-identical uncompressed tars, and so identical diff IDs. The compressed
+layer blobs, and so the layer digests, are byte-identical when built with the
+same Go toolchain; Go does not guarantee identical `compress/gzip` output
+across releases.
 
 ## Development and Testing
 

@@ -175,8 +175,8 @@ func TestEndToEnd(t *testing.T) {
 			t.Errorf("layer %d missing source.artifact.filename.checksum annotation", i)
 		}
 
-		if layerDesc.MediaType != ocispec.MediaTypeImageLayer {
-			t.Errorf("layer %d mediaType: expected %s, got %s", i, ocispec.MediaTypeImageLayer, layerDesc.MediaType)
+		if layerDesc.MediaType != ocispec.MediaTypeImageLayerGzip {
+			t.Errorf("layer %d mediaType: expected %s, got %s", i, ocispec.MediaTypeImageLayerGzip, layerDesc.MediaType)
 		}
 	}
 
@@ -218,7 +218,8 @@ func TestEndToEnd(t *testing.T) {
 			continue
 		}
 
-		tarReader := tar.NewReader(strings.NewReader(string(blobData)))
+		layerData := uncompressedLayer(t, blobData)
+		tarReader := tar.NewReader(bytes.NewReader(layerData))
 		hasBlob := false
 		hasSymlink := false
 		for {
@@ -351,6 +352,22 @@ func sha256Hex(b []byte) string {
 	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
 
+// uncompressedLayer returns the layer tar, decompressing gzip blobs when
+// present. Compression is detected from the content, as merging does, not from
+// the descriptor's media type.
+func uncompressedLayer(t *testing.T, blob []byte) []byte {
+	t.Helper()
+	layer, err := oci.UncompressedLayer(bytes.NewReader(blob))
+	if err != nil {
+		t.Fatalf("opening layer: %v", err)
+	}
+	data, err := io.ReadAll(layer)
+	if err != nil {
+		t.Fatalf("decompressing layer: %v", err)
+	}
+	return data
+}
+
 // layerArtifact returns the artifact packed at ./blobs/sha256/<hash> inside a
 // layer of a built image, decompressing the layer if it is gzipped.
 func layerArtifact(t *testing.T, l oci.MergeLayer) []byte {
@@ -360,13 +377,8 @@ func layerArtifact(t *testing.T, l oci.MergeLayer) []byte {
 		t.Fatalf("reading layer blob %s: %v", l.Descriptor.Digest, err)
 	}
 
-	var r io.Reader = bytes.NewReader(blob)
-	if gzipReader, err := gzip.NewReader(bytes.NewReader(blob)); err == nil {
-		defer gzipReader.Close()
-		r = gzipReader
-	}
-
-	data, ok := tarEntry(t, r, "./blobs/sha256/")
+	data, ok := tarEntry(
+		t, bytes.NewReader(uncompressedLayer(t, blob)), "./blobs/sha256/")
 	if !ok {
 		t.Fatalf("layer %s has no inner artifact entry", l.Descriptor.Digest)
 	}
@@ -472,51 +484,53 @@ func TestMergeCombinesDistinctParents(t *testing.T) {
 	assertSRPMLayer(t, "layer 2", outImg.Layers[2], srpmC, "pkg-c")
 }
 
-// TestMergeGzippedLayerDeduplicates covers merging a source image whose layers
-// are gzip-compressed, regardless of what produced them — a registry round-trip
-// (e.g. skopeo recompressing on copy), or any tool that emits "+gzip" layers.
-func TestMergeGzippedLayerDeduplicates(t *testing.T) {
+// TestMergeForeignGzipLayerDeduplicates covers merging a source image whose
+// layers were gzip-compressed by another tool. Such a layer can pack the same
+// tar as a fresh gobsi layer but have different gzip bytes, so a different
+// digest; it must still deduplicate by the artifact it carries.
+func TestMergeForeignGzipLayerDeduplicates(t *testing.T) {
 	srpmFile := buildTestSRPM(t)
 	srpmDir := filepath.Dir(srpmFile)
 
-	// A normal gobsi image, then a gzipped clone of it.
+	// A gobsi image, then a copy with its layers re-gzipped by another encoder.
 	gobsiImg := t.TempDir()
 	if err := gobsi.BuildSourceImage(gobsi.BuildConfig{SRPMDir: srpmDir, OutputDir: gobsiImg}); err != nil {
 		t.Fatalf("building gobsi image: %v", err)
 	}
-	gzImg := gzipImage(t, gobsiImg)
+	foreignImg := regzippedImage(t, gobsiImg)
 
-	// Sanity: the gzipped layer really is gzip-compressed, and its inner
-	// artifact hash matches the uncompressed original.
-	gzManifest := readManifest(t, gzImg)
-	if len(gzManifest.Layers) != 1 {
-		t.Fatalf("expected gzipped image to have 1 layer, got %d", len(gzManifest.Layers))
+	// Sanity: the foreign layer holds the same tar and artifact as gobsi's own,
+	// but is a different blob. Otherwise the merge below could deduplicate by
+	// layer digest and the test would prove nothing.
+	gobsiLayers := loadImage(t, gobsiImg).Layers
+	foreignLayers := loadImage(t, foreignImg).Layers
+	if len(gobsiLayers) != 1 || len(foreignLayers) != 1 {
+		t.Fatalf("expected 1 layer in each image, got gobsi=%d foreign=%d", len(gobsiLayers), len(foreignLayers))
 	}
-	if mt := gzManifest.Layers[0].MediaType; !strings.Contains(mt, "gzip") {
-		t.Fatalf("expected gzip layer mediaType, got %s", mt)
+	if foreignLayers[0].Descriptor.Digest == gobsiLayers[0].Descriptor.Digest {
+		t.Fatalf("re-gzipped layer has gobsi's own digest %s", gobsiLayers[0].Descriptor.Digest)
 	}
-	gzInner, err := oci.InnerArtifactHash(
-		filepath.Join(gzImg, "blobs", "sha256", gzManifest.Layers[0].Digest.Encoded()),
-	)
+	if foreignLayers[0].DiffID != gobsiLayers[0].DiffID {
+		t.Fatalf("diff ID changed by re-gzipping: got %s, want %s", foreignLayers[0].DiffID, gobsiLayers[0].DiffID)
+	}
+	foreignInner, err := oci.InnerArtifactHash(foreignLayers[0].BlobPath)
 	if err != nil {
-		t.Fatalf("reading gzip inner hash: %v", err)
+		t.Fatalf("reading foreign inner hash: %v", err)
 	}
-	origInner, err := oci.InnerArtifactHash(
-		filepath.Join(gobsiImg, "blobs", "sha256", readManifest(t, gobsiImg).Layers[0].Digest.Encoded()),
-	)
+	gobsiInner, err := oci.InnerArtifactHash(gobsiLayers[0].BlobPath)
 	if err != nil {
-		t.Fatalf("reading original inner hash: %v", err)
+		t.Fatalf("reading gobsi inner hash: %v", err)
 	}
-	if gzInner == "" || gzInner != origInner {
-		t.Fatalf("cross-format inner hash mismatch: gzip=%q original=%q", gzInner, origInner)
+	if foreignInner == "" || foreignInner != gobsiInner {
+		t.Fatalf("inner hash mismatch: foreign=%q gobsi=%q", foreignInner, gobsiInner)
 	}
 
-	// Build fresh from the same SRPM, merging the gzipped image: the gzipped
-	// layer must dedup against the fresh uncompressed one.
+	// Build fresh from the same SRPM, merging the foreign image: the fresh
+	// layer must deduplicate against the foreign parent layer, which is kept.
 	out := t.TempDir()
 	err = gobsi.BuildSourceImage(gobsi.BuildConfig{
 		SRPMDir:   srpmDir,
-		MergeDirs: []string{gzImg},
+		MergeDirs: []string{foreignImg},
 		OutputDir: out,
 	})
 	if err != nil {
@@ -525,7 +539,10 @@ func TestMergeGzippedLayerDeduplicates(t *testing.T) {
 
 	outImg := loadImage(t, out)
 	if len(outImg.Layers) != 1 {
-		t.Fatalf("expected 1 layer (gzip duplicate dropped), got %d", len(outImg.Layers))
+		t.Fatalf("expected 1 layer (duplicate dropped), got %d", len(outImg.Layers))
+	}
+	if got, want := outImg.Layers[0].Descriptor.Digest, foreignLayers[0].Descriptor.Digest; got != want {
+		t.Errorf("surviving layer digest: got %s, want the parent's %s", got, want)
 	}
 
 	assertSRPMLayer(t, "surviving layer", outImg.Layers[0], srpmFile, "testpkg")
@@ -594,11 +611,11 @@ func copyFile(t *testing.T, src, dst string) {
 	}
 }
 
-// gzipImage builds a new OCI image layout that is a copy of the one at srcDir
-// with every layer re-encoded as a gzip-compressed layer, mimicking a source
-// image whose layers arrived gzip-compressed (e.g. after a registry round-trip).
-// Diff IDs (uncompressed digests) are preserved. It returns the new directory.
-func gzipImage(t *testing.T, srcDir string) string {
+// regzippedImage builds a new OCI image layout that is a copy of the one at
+// srcDir with every layer re-gzipped at gzip.BestCompression, a level gobsi
+// does not use, mimicking layers compressed by another tool. The tars,
+// annotations, and diff IDs are preserved; the layer digests change.
+func regzippedImage(t *testing.T, srcDir string) string {
 	t.Helper()
 
 	src, err := oci.LoadImage(srcDir)
@@ -622,19 +639,22 @@ func gzipImage(t *testing.T, srcDir string) string {
 	var layers []ocispec.Descriptor
 	var diffIDs []digest.Digest
 	for _, l := range src.Layers {
-		raw, err := os.ReadFile(l.BlobPath)
+		blob, err := os.ReadFile(l.BlobPath)
 		if err != nil {
 			t.Fatalf("reading layer blob: %v", err)
 		}
-		var buf strings.Builder
-		gz := gzip.NewWriter(&buf)
-		if _, err := gz.Write(raw); err != nil {
+		var buf bytes.Buffer
+		gz, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+		if err != nil {
+			t.Fatalf("creating gzip writer: %v", err)
+		}
+		if _, err := gz.Write(uncompressedLayer(t, blob)); err != nil {
 			t.Fatalf("gzipping layer: %v", err)
 		}
 		if err := gz.Close(); err != nil {
-			t.Fatalf("closing gzip: %v", err)
+			t.Fatalf("closing gzip writer: %v", err)
 		}
-		gzData := []byte(buf.String())
+		gzData := buf.Bytes()
 		dgst := writeBlob(gzData)
 
 		desc := l.Descriptor
